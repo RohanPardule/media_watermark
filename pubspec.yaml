@@ -1,0 +1,26 @@
+name: media_watermark
+description: >-
+  Flutter package to overlay a logo watermark on photos and videos before
+  upload. Supports image compositing and FFmpeg-based video stamping.
+version: 1.0.0
+homepage: https://github.com/innowraptechnologies/media_watermark
+repository: https://github.com/innowraptechnologies/media_watermark
+issue_tracker: https://github.com/innowraptechnologies/media_watermark/issues
+
+environment:
+  sdk: ^3.5.0
+  flutter: ">=3.24.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  ffmpeg_kit_flutter_new: ^4.4.2
+  image: ^4.8.0
+  path: ^1.9.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
