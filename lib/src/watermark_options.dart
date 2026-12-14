@@ -10,6 +10,8 @@ class WatermarkOptions {
     this.maxLogoWidth = 280,
     this.minMargin = 8,
     this.maxMargin = 48,
+    this.maxVideoDimension = 1920,
+    this.maxVideoFrameRate = 30,
   });
 
   /// Logo width as a fraction of media width.
@@ -38,4 +40,11 @@ class WatermarkOptions {
 
   /// Upper bound for photo margin in pixels.
   final int maxMargin;
+
+  /// Longest side, in pixels, of re-encoded videos (larger ones are scaled
+  /// down; 1920 means 1080p for 16:9 and 9:16 footage).
+  final int maxVideoDimension;
+
+  /// Highest frame rate of re-encoded videos; slower videos keep their rate.
+  final int maxVideoFrameRate;
 }

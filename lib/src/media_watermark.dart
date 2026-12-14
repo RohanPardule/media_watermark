@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -100,54 +101,147 @@ class MediaWatermark {
     }
   }
 
-  /// Overlays the logo on a video via FFmpeg. Returns the original path on failure.
-  Future<String> stampVideo(String sourcePath) async {
+  /// Overlays the logo on a video via FFmpeg. Returns the original path on
+  /// failure; use [tryStampVideo] to find out that it failed.
+  Future<String> stampVideo(String sourcePath) async =>
+      await tryStampVideo(sourcePath) ?? sourcePath;
+
+  /// Overlays the logo on a video and re-encodes it to a format every phone
+  /// plays: H.264 High profile, 8-bit 4:2:0, AAC stereo, at most
+  /// [WatermarkOptions.maxVideoDimension] px and
+  /// [WatermarkOptions.maxVideoFrameRate] fps. HDR video is tone mapped to SDR.
+  ///
+  /// Returns null when the video could not be processed.
+  Future<String?> tryStampVideo(String sourcePath) async {
     try {
       final logoPath = await _ensureLogoFile();
-      final outPath = p.join(
-        Directory.systemTemp.path,
-        '${options.tempFilePrefix}_${DateTime.now().millisecondsSinceEpoch}.mp4',
-      );
+      final isHdr = await _isHdrVideo(sourcePath);
 
-      final filter =
-          '[1:v][0:v]scale2ref=w=iw*${options.logoWidthRatio}:h=ow/mdar[wm][base];'
-          '[base][wm]overlay=x=W*${options.marginRatio}:y=H-h-H*${options.marginRatio}:format=auto';
+      // Each later attempt drops an option that a given FFmpeg build or
+      // source file might not support, so a playable file is still produced.
+      final attempts = <_VideoEncodeAttempt>[
+        if (isHdr) const _VideoEncodeAttempt(toneMapHdr: true, capFps: true),
+        const _VideoEncodeAttempt(toneMapHdr: false, capFps: true),
+        const _VideoEncodeAttempt(toneMapHdr: false, capFps: false),
+      ];
 
-      final session = await FFmpegKit.executeWithArguments([
-        '-y',
-        '-i',
-        sourcePath,
-        '-i',
-        logoPath,
-        '-filter_complex',
-        filter,
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '23',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-movflags',
-        '+faststart',
-        outPath,
-      ]);
+      for (final attempt in attempts) {
+        final outPath = p.join(
+          Directory.systemTemp.path,
+          '${options.tempFilePrefix}_${DateTime.now().microsecondsSinceEpoch}.mp4',
+        );
+        final session = await FFmpegKit.executeWithArguments(
+          _videoArguments(sourcePath, logoPath, outPath, attempt),
+        );
 
-      final returnCode = await session.getReturnCode();
-      if (ReturnCode.isSuccess(returnCode) && await File(outPath).exists()) {
-        return outPath;
+        final returnCode = await session.getReturnCode();
+        final outFile = File(outPath);
+        if (ReturnCode.isSuccess(returnCode) &&
+            await outFile.exists() &&
+            await outFile.length() > 0) {
+          return outPath;
+        }
+
+        final failLogs = await session.getAllLogsAsString();
+        debugPrint(
+          'MediaWatermark.stampVideo ffmpeg failed ($attempt): $failLogs',
+        );
+        if (await outFile.exists()) await outFile.delete();
       }
-
-      final failLogs = await session.getAllLogsAsString();
-      debugPrint('MediaWatermark.stampVideo ffmpeg failed: $failLogs');
-      return sourcePath;
+      return null;
     } catch (e, st) {
       debugPrint('MediaWatermark.stampVideo failed: $e\n$st');
-      return sourcePath;
+      return null;
     }
+  }
+
+  List<String> _videoArguments(
+    String sourcePath,
+    String logoPath,
+    String outPath,
+    _VideoEncodeAttempt attempt,
+  ) {
+    final maxSize = options.maxVideoDimension;
+    final prepareVideo = [
+      // Tone map HDR (HLG / PQ, e.g. iPhone footage) to SDR BT.709 so colours
+      // are not washed out once converted to 8-bit.
+      if (attempt.toneMapHdr)
+        'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,'
+            'tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv',
+      // Fit within maxSize x maxSize (1080p for 16:9 or 9:16), never upscale.
+      "scale=w='min($maxSize,iw)':h='min($maxSize,ih)'"
+          ':force_original_aspect_ratio=decrease:force_divisible_by=2',
+      'format=yuv420p',
+    ].join(',');
+
+    // In scale2ref, iw refers to the reference (the video) and mdar to the
+    // logo, so the logo is logoWidthRatio of the video width at its own aspect.
+    final filter = '[0:v]$prepareVideo[base];'
+        '[1:v][base]scale2ref=w=iw*${options.logoWidthRatio}:h=ow/mdar[wm][ref];'
+        '[ref][wm]overlay=x=W*${options.marginRatio}'
+        ':y=H-h-H*${options.marginRatio}:format=auto,format=yuv420p[out]';
+
+    return [
+      '-y',
+      '-i',
+      sourcePath,
+      '-i',
+      logoPath,
+      '-filter_complex',
+      filter,
+      '-map',
+      '[out]',
+      // First audio track only: iPhones can add a spatial-audio track that
+      // FFmpeg cannot decode.
+      '-map',
+      '0:a:0?',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '23',
+      '-profile:v',
+      'high',
+      // 8-bit 4:2:0: 10-bit (High 10) H.264 has no hardware decoder on most
+      // phones and fails to play.
+      '-pix_fmt',
+      'yuv420p',
+      if (attempt.capFps) ...['-fpsmax', '${options.maxVideoFrameRate}'],
+      if (attempt.toneMapHdr) ...[
+        '-colorspace',
+        'bt709',
+        '-color_primaries',
+        'bt709',
+        '-color_trc',
+        'bt709',
+      ],
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-ac',
+      '2',
+      '-movflags',
+      '+faststart',
+      outPath,
+    ];
+  }
+
+  /// Whether the first video stream uses an HDR transfer (HLG or PQ).
+  Future<bool> _isHdrVideo(String path) async {
+    try {
+      final session = await FFprobeKit.getMediaInformation(path);
+      final streams = session.getMediaInformation()?.getStreams() ?? const [];
+      for (final stream in streams) {
+        if (stream.getType() != 'video') continue;
+        final transfer = stream.getAllProperties()?['color_transfer'];
+        return transfer == 'arib-std-b67' || transfer == 'smpte2084';
+      }
+    } catch (e) {
+      debugPrint('MediaWatermark: could not probe $path: $e');
+    }
+    return false;
   }
 
   /// Writes a reasonably sized logo PNG to temp for FFmpeg overlays.
@@ -174,4 +268,14 @@ class MediaWatermark {
     _cachedLogoFilePath = path;
     return path;
   }
+}
+
+class _VideoEncodeAttempt {
+  const _VideoEncodeAttempt({required this.toneMapHdr, required this.capFps});
+
+  final bool toneMapHdr;
+  final bool capFps;
+
+  @override
+  String toString() => 'toneMapHdr: $toneMapHdr, capFps: $capFps';
 }
